@@ -125,6 +125,7 @@ fn print_help() {
          \x20                                 run; detaches and exits by default\n\
          sessionhubd stop                   stop the running daemon\n\
          sessionhubd restart [--force]      stop and start again, to load a new build\n\
+         sessionhubd restart --revive       the same, and agent sessions are resumed after\n\
          sessionhubd status                 port, live terminal count, uptime\n\
          sessionhubd token rotate           replace the token; the old one stops working\n\
          \n\
@@ -435,7 +436,7 @@ fn cmd_status() -> ExitCode {
 }
 
 fn cmd_stop() -> ExitCode {
-    if stop_daemon() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    if stop_daemon(false) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 /// Stop the daemon if it is running. `true` when nothing is left behind —
@@ -444,7 +445,7 @@ fn cmd_stop() -> ExitCode {
 /// Split out of `cmd_stop` so `restart` can reuse it: `ExitCode` cannot be
 /// compared, so a restart built on `cmd_stop` would have no way to tell whether
 /// the stop actually worked before starting again.
-fn stop_daemon() -> bool {
+fn stop_daemon(revive: bool) -> bool {
     let Some(cfg) = load_config() else { return false };
     let pidfile = daemon::read_pid_file();
     let port = pidfile.map(|p| p.port).unwrap_or(cfg.port);
@@ -467,7 +468,7 @@ fn stop_daemon() -> bool {
     if status.terminals_alive > 0 {
         println!("Stopping {} live terminal(s)…", status.terminals_alive);
     }
-    if !daemon::request_stop(port, &cfg.token) {
+    if !daemon::request_stop(port, &cfg.token, revive) {
         eprintln!("The daemon refused the stop command.");
         return false;
     }
@@ -498,19 +499,23 @@ fn cmd_restart(argv: &[String], home: Option<PathBuf>) -> ExitCode {
     let Some(cfg) = load_config() else { return ExitCode::FAILURE };
     let port = daemon::read_pid_file().map(|p| p.port).unwrap_or(cfg.port);
 
+    // `--revive`: the agent sessions are noted and resumed by the daemon that
+    // comes up. It is its own go-ahead; a plain shell still ends.
+    let revive = has_flag(argv, "--revive");
     match daemon::probe(port, &cfg.token) {
-        Some(status) if status.terminals_alive > 0 && !has_flag(argv, "--force") => {
+        Some(status) if status.terminals_alive > 0 && !revive && !has_flag(argv, "--force") => {
             eprintln!(
                 "{} live terminal(s) would be killed: they are children of the daemon\n\
                  and cannot outlive it. Nothing has been stopped.\n\
                  \n\
-                 Run `sessionhubd restart --force` to go ahead anyway.",
+                 Run `sessionhubd restart --revive` to have the agent sessions resumed\n\
+                 afterwards, or `sessionhubd restart --force` to go ahead without.",
                 status.terminals_alive
             );
             return ExitCode::from(2);
         }
         Some(_) => {
-            if !stop_daemon() {
+            if !stop_daemon(revive) {
                 eprintln!("Not restarting: the daemon is still up.");
                 return ExitCode::FAILURE;
             }
@@ -1846,6 +1851,12 @@ pub fn run_daemon(home: Option<PathBuf>) {
     // hundred microseconds every couple of seconds — see `memory::watch`.
     memory::watch(tx.clone());
 
+    // config.toml edited by hand while this runs: taken in, not overwritten.
+    let config_tx = tx.clone();
+    config::watch(move || {
+        let _ = config_tx.send(state::Cmd::ConfigFile);
+    });
+
     let actor_cfg = cfg.clone();
     let actor_tx = tx.clone();
     let actor = thread::spawn(move || state::run(actor_cfg, rx, actor_tx, registry_cfg));
@@ -1887,27 +1898,54 @@ fn flag_value(argv: &[String], name: &str) -> Option<String> {
 /// console left — and to stderr as well while still in the foreground.
 fn init_logging() {
     let _ = std::fs::create_dir_all(config::dir());
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(config::log_path())
-        .ok()
-        .map(|f| Arc::new(Mutex::new(f)));
+    let log = Arc::new(Mutex::new(LogFile::open(config::log_path())));
 
-    let make = move || Tee { file: file.clone() };
+    let make = move || Tee { log: log.clone() };
     let _ = tracing_subscriber::fmt().with_ansi(false).with_writer(make).try_init();
 }
 
+/// Past this the log becomes `sessionhubd.1.log` — replacing the previous one
+/// — and a fresh one is started. It used to grow for as long as the machine
+/// had the daemon: 35 MB in four months.
+const LOG_MAX: u64 = 5 * 1024 * 1024;
+
+struct LogFile {
+    path: PathBuf,
+    file: Option<File>,
+    size: u64,
+}
+
+impl LogFile {
+    fn open(path: PathBuf) -> Self {
+        let file = OpenOptions::new().create(true).append(true).open(&path).ok();
+        let size = file.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len());
+        LogFile { path, file, size }
+    }
+
+    fn write(&mut self, buf: &[u8], max: u64) {
+        if self.size >= max {
+            let old = self.path.with_extension("1.log");
+            // Closed before the rename: Windows will not move an open file.
+            self.file = None;
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&self.path, &old);
+            *self = LogFile::open(std::mem::take(&mut self.path));
+        }
+        if let Some(f) = &mut self.file {
+            let _ = f.write_all(buf);
+            self.size += buf.len() as u64;
+        }
+    }
+}
+
 struct Tee {
-    file: Option<Arc<Mutex<File>>>,
+    log: Arc<Mutex<LogFile>>,
 }
 
 impl Write for Tee {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Some(f) = &self.file {
-            if let Ok(mut f) = f.lock() {
-                let _ = f.write_all(buf);
-            }
+        if let Ok(mut log) = self.log.lock() {
+            log.write(buf, LOG_MAX);
         }
         // A detached process has no stderr; failing there is not an error.
         let _ = std::io::stderr().write_all(buf);
@@ -1915,8 +1953,8 @@ impl Write for Tee {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        if let Some(f) = &self.file {
-            if let Ok(mut f) = f.lock() {
+        if let Ok(mut log) = self.log.lock() {
+            if let Some(f) = &mut log.file {
                 let _ = f.flush();
             }
         }
@@ -1927,6 +1965,28 @@ impl Write for Tee {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_log_starts_over_past_its_limit() {
+        let dir = std::env::temp_dir().join(format!("sessionhub-logtest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sessionhubd.log");
+        let mut log = super::LogFile::open(path.clone());
+        log.write(b"0123456789", 15);
+        log.write(b"abcdefghij", 15);
+        assert!(!dir.join("sessionhubd.1.log").exists(), "not yet past the limit");
+        log.write(b"third", 15);
+        assert_eq!(std::fs::read(dir.join("sessionhubd.1.log")).unwrap(), b"0123456789abcdefghij");
+        assert_eq!(std::fs::read(&path).unwrap(), b"third");
+        // A file already too large when the daemon starts goes at the first line.
+        drop(log);
+        let mut log = super::LogFile::open(path.clone());
+        log.write(b"x", 3);
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
+        drop(log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn argv(items: &[&str]) -> Vec<String> {

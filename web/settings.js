@@ -958,6 +958,42 @@ export class Settings {
     );
   }
 
+  /// Restart the daemon as it is, for what is only read at its start (the
+  /// port, a build put in place by hand). Agent sessions are resumed by the
+  /// daemon that comes up — the road an update takes, without the update.
+  restartRow() {
+    const bar = document.createElement('div');
+    bar.className = 'usagebar';
+    const note = document.createElement('span');
+    note.className = 'usage';
+    note.textContent = 'Agent sessions come back, resumed; a plain shell does not.';
+    const go = document.createElement('button');
+    go.type = 'button';
+    go.id = 'restart-daemon';
+    go.className = 'secbtn';
+    go.textContent = 'Restart sessionhub';
+    // Two clicks, like everything else here that ends a terminal.
+    go.onclick = () => {
+      if (go.dataset.armed) {
+        go.disabled = true;
+        go.textContent = 'Restarting…';
+        this.onUpdate('restart');
+        return;
+      }
+      go.dataset.armed = '1';
+      go.classList.add('armed');
+      go.textContent = 'Click again to restart';
+      setTimeout(() => {
+        if (!go.isConnected || go.disabled) return;
+        delete go.dataset.armed;
+        go.classList.remove('armed');
+        go.textContent = 'Restart sessionhub';
+      }, 5000);
+    };
+    bar.append(note, go);
+    return bar;
+  }
+
   updatePane() {
     const pane = document.createElement('div');
     pane.className = 'sec update';
@@ -998,6 +1034,7 @@ export class Settings {
     // below: this is the one thing on this pane that works when the daemon has
     // nothing to say.
     pane.appendChild(this.refreshRow());
+    pane.appendChild(this.restartRow());
 
     if (!r) return pane;
 

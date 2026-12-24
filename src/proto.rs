@@ -189,6 +189,9 @@ pub enum ClientMsg {
     /// Install that release: download it, then restart into it. Every live
     /// terminal dies with the daemon, so the UI asks twice before sending this.
     UpdateApply,
+    /// Stop the daemon and start it again, as it is — for a setting only read
+    /// at the start. Agent sessions are resumed by the one that comes up.
+    RestartDaemon,
     /// Install only the interface from that release. Costs no restart and kills
     /// no terminal — most releases change nothing else.
     UpdateApplyWeb,
@@ -370,6 +373,11 @@ pub enum ClientMsg {
         id: u32,
         #[serde(default)]
         color: String,
+    },
+    /// Take this terminal out from under the one whose agent started it, so
+    /// the sidebar lists it on its own. What it started itself stays under it.
+    Unparent {
+        id: u32,
     },
 }
 

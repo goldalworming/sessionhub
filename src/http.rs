@@ -53,6 +53,11 @@ static CTX: OnceLock<ServeCtx> = OnceLock::new();
 static REMOTE_COMMANDS: AtomicBool = AtomicBool::new(true);
 
 static LAN: Mutex<Option<LanListener>> = Mutex::new(None);
+/// The paired machines that did not answer the last time they were dialled.
+/// A page keeps trying a machine that is switched off, and each try used to
+/// be a line in the log: 200 an hour. Now it is said once, and once more when
+/// the machine is back.
+static UNREACHABLE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// While network access is on: the address chosen for it, and the addresses
 /// that were there to open the last time it was opened. `follow_the_network`
 /// compares the second with what the machine has now.
@@ -554,6 +559,7 @@ fn handle(
     // must keep working exactly as before.
     let spawn_body_len = req.header("content-length").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
     let put_body = if req.path == "/api/put"
+        || req.path == "/api/transcribe"
         || req.path == "/api/term/send"
         || (req.path == "/api/term/spawn" && spawn_body_len > 0)
     {
@@ -601,7 +607,7 @@ fn handle(
     match req.path.as_str() {
         "/ws" => upgrade(sock, req, tx, id, drop_limit(&cfg)),
         "/api/status" => api_status(&mut sock, &cfg, &tx, started),
-        "/api/stop" => api_stop(&mut sock, &tx),
+        "/api/stop" => api_stop(&mut sock, &req, &tx),
         "/api/reload" => api_reload(&mut sock, &token),
         "/api/file" => api_file(&mut sock, &req),
         "/api/exec" => api_exec(&mut sock, &req),
@@ -611,6 +617,7 @@ fn handle(
         "/api/term/send" => api_term_send(&mut sock, &req, &tx, put_body),
         "/api/term/capture" => api_term_capture(&mut sock, &req, &tx),
         "/api/show" => api_show(&mut sock, &req, &tx),
+        "/api/transcribe" => api_transcribe(&mut sock, put_body),
         "/api/signout" => api_signout(&mut sock),
         _ => serve_static(&mut sock, &req, set_cookie, &secret),
     }
@@ -647,9 +654,22 @@ fn relay_ws(sock: TcpStream, req: Request, r: crate::config::Remote) -> io::Resu
     // Connect to the far side first; if that fails, the client can still be told
     // over plain HTTP instead of getting a connection that dies suddenly.
     let far = match crate::remote::dial_ws(&r, page_id(&req).as_deref()) {
-        Ok(f) => f,
+        Ok(f) => {
+            if let Ok(mut down) = UNREACHABLE.lock() {
+                if let Some(i) = down.iter().position(|n| *n == r.name) {
+                    down.swap_remove(i);
+                    info!(remote = %r.name, "the paired machine answers again");
+                }
+            }
+            f
+        }
         Err(e) => {
-            warn!(remote = %r.name, error = %e, "could not reach the paired machine");
+            if let Ok(mut down) = UNREACHABLE.lock() {
+                if !down.contains(&r.name) {
+                    down.push(r.name.clone());
+                    warn!(remote = %r.name, error = %e, "could not reach the paired machine; not said again until it answers");
+                }
+            }
             let mut sock = sock;
             return respond(&mut sock, 502, "text/plain; charset=utf-8", e.as_bytes());
         }
@@ -758,6 +778,20 @@ fn relay_put(
 /// for the first two bytes of a sound before anything else and plays nothing
 /// unless a 206 comes back; every browser needs it to seek.
 fn serve_file_bytes(sock: &mut TcpStream, req: &Request, path: &str, body: &[u8], cache: &str) -> io::Result<()> {
+    // Markdown as a page to read (`render=md`, from the file panel's menu).
+    // Done here, where a paired machine's file passes too, so the far side
+    // needs no newer daemon. A tighter leash than an HTML file gets: markdown
+    // may carry raw HTML, and a page that is only read needs no scripts.
+    if req.query_param("render").as_deref() == Some("md") {
+        let page = markdown_page(path, &String::from_utf8_lossy(body));
+        return respond_with(
+            sock,
+            200,
+            "text/html; charset=utf-8",
+            page.as_bytes(),
+            "Content-Security-Policy: sandbox allow-popups\r\n",
+        );
+    }
     let ctype = mime_of(path);
     let csp = if ctype.starts_with("text/html") {
         "Content-Security-Policy: sandbox allow-scripts allow-modals allow-popups
@@ -784,6 +818,36 @@ fn serve_file_bytes(sock: &mut TcpStream, req: &Request, path: &str, body: &[u8]
         ),
     }
 }
+
+/// A markdown file as an HTML page: tables, task lists, strikethrough and
+/// footnotes as GitHub writes them, in the reader's light or dark.
+fn markdown_page(path: &str, text: &str) -> String {
+    use pulldown_cmark::{html, Options, Parser};
+    let opts = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES;
+    let mut body = String::with_capacity(text.len() * 3 / 2);
+    html::push_html(&mut body, Parser::new_ext(text, opts));
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let title = name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+<meta name=\"color-scheme\" content=\"light dark\"><title>{title}</title><style>{MARKDOWN_CSS}</style></head>\
+<body>{body}</body></html>"
+    )
+}
+
+const MARKDOWN_CSS: &str = "\
+body{max-width:820px;margin:0 auto;padding:24px 18px 64px;font:16px/1.6 system-ui,-apple-system,Segoe UI,sans-serif;overflow-wrap:break-word}\
+h1,h2{border-bottom:1px solid #8884;padding-bottom:.3em}h1,h2,h3,h4{line-height:1.25;margin:1.5em 0 .6em}\
+a{color:#2f6feb}img{max-width:100%}hr{border:0;border-top:1px solid #8884}\
+code,pre{font:13.5px/1.5 ui-monospace,Consolas,Menlo,monospace}code{background:#8882;padding:.15em .35em;border-radius:4px}\
+pre{background:#8882;padding:12px 14px;border-radius:6px;overflow:auto}pre code{background:none;padding:0}\
+blockquote{margin:0;padding:0 1em;border-left:4px solid #8886;opacity:.85}\
+table{border-collapse:collapse;display:block;overflow:auto}th,td{border:1px solid #8886;padding:6px 12px}th{background:#8882}\
+li>input{margin-right:.5em}";
 
 /// The first and last byte a `Range` header asks for, of `len` bytes:
 /// `bytes=a-b`, `bytes=a-` or `bytes=-n` (the last n). One range only.
@@ -1242,6 +1306,84 @@ fn relay_term_capture(
     }
 }
 
+/// The model that turns speech into text, by its OpenRouter name.
+const VOICE_MODEL: &str = "google/gemini-3.1-flash-lite";
+
+/// Speech to text: the body is a WAV recording in base64, the answer is what
+/// was said in it.
+///
+/// The recording goes to OpenRouter under the key pi uses
+/// (`OPENROUTER_API_KEY`, read from this daemon's environment) — pi itself
+/// cannot carry audio, it hands a sound file to the model as text. Nothing is
+/// kept: the request lives in a file only for as long as curl reads it.
+fn api_transcribe(sock: &mut TcpStream, body: Vec<u8>) -> io::Result<()> {
+    let plain = "text/plain; charset=utf-8";
+    let Ok(key) = std::env::var("OPENROUTER_API_KEY") else {
+        return respond(sock, 503, plain, b"OPENROUTER_API_KEY is not set where sessionhub runs\n");
+    };
+    let Ok(wav) = String::from_utf8(body) else {
+        return respond(sock, 400, plain, b"400 the recording must be base64\n");
+    };
+    let ask = serde_json::json!({
+        "model": VOICE_MODEL,
+        "max_tokens": 1000,
+        "messages": [{ "role": "user", "content": [
+            { "type": "text", "text": "Transcribe the speech in this recording, in the language \
+                it is spoken in. Reply with the words only. If nobody speaks, reply with nothing." },
+            { "type": "input_audio", "input_audio": { "data": wav.trim(), "format": "wav" } },
+        ]}],
+    });
+    match ask_openrouter(&key, &ask.to_string()).and_then(|out| said(&out)) {
+        Ok(text) => respond(sock, 200, plain, text.as_bytes()),
+        Err(e) => {
+            warn!(error = %e, "speech could not be turned into text");
+            respond(sock, 502, plain, e.as_bytes())
+        }
+    }
+}
+
+/// One request to OpenRouter, through curl like every other outbound call
+/// here. The key goes in on curl's stdin, not its arguments, where any
+/// process on the machine could read it.
+fn ask_openrouter(key: &str, ask: &str) -> Result<Vec<u8>, String> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let file = crate::config::home()
+        .join(format!("say-{}-{}.json", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&file, ask).map_err(|e| format!("could not write the request: {e}"))?;
+    let out = (|| {
+        let mut child = crate::pty::quiet_command(crate::pty::curl_path())
+            .args(["-sS", "--max-time", "60", "-K", "-", "-H", "Content-Type: application/json"])
+            .arg("--data-binary")
+            .arg(format!("@{}", file.display()))
+            .arg("https://openrouter.ai/api/v1/chat/completions")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("could not run curl: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "header = \"Authorization: Bearer {key}\"");
+        }
+        let out = child.wait_with_output().map_err(|e| format!("curl did not finish: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("OpenRouter was not reached: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(out.stdout)
+    })();
+    let _ = std::fs::remove_file(&file);
+    out
+}
+
+/// The text in a chat completion, or the reason there is none.
+fn said(answer: &[u8]) -> Result<String, String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(answer).map_err(|e| format!("OpenRouter answered something else: {e}"))?;
+    if let Some(text) = v["choices"][0]["message"]["content"].as_str() {
+        return Ok(text.trim().to_string());
+    }
+    Err(v["error"]["message"].as_str().unwrap_or("OpenRouter gave no text").to_string())
+}
+
 /// The bytes after the head. `read_head` stops at the blank line, so whatever
 /// follows is still on the socket, waiting.
 fn read_body(sock: &mut TcpStream, req: &Request) -> Result<Vec<u8>, String> {
@@ -1299,9 +1441,13 @@ fn api_status(
     respond(sock, 200, "application/json", body.as_bytes())
 }
 
-fn api_stop(sock: &mut TcpStream, tx: &Sender<Cmd>) -> io::Result<()> {
+fn api_stop(sock: &mut TcpStream, req: &Request, tx: &Sender<Cmd>) -> io::Result<()> {
     respond(sock, 200, "application/json", br#"{"stopping":true}"#)?;
     let tx = tx.clone();
+    // A stop that is half of a restart: the sessions are noted before they end.
+    if req.query_param("revive").is_some() {
+        let _ = tx.send(Cmd::SaveRevive);
+    }
     // Answer first, then die — so `sessionhubd stop` knows the command landed
     // instead of guessing from a dropped connection.
     thread::spawn(move || {
@@ -2075,6 +2221,21 @@ fn token_ok(expected: &str, given: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_words_come_out_of_an_answer() {
+        assert_eq!(said(br#"{"choices":[{"message":{"content":" run the tests \n"}}]}"#).unwrap(), "run the tests");
+        assert_eq!(said(br#"{"error":{"message":"no credits"}}"#).unwrap_err(), "no credits");
+        assert!(said(b"<html>").is_err());
+    }
+
+    #[test]
+    fn markdown_becomes_a_page() {
+        let page = super::markdown_page("C:\\x\\<b>.md", "# Judul\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n- [x] beres ~~batal~~\n");
+        assert!(page.contains("<h1>Judul</h1>") && page.contains("<table>") && page.contains("<del>batal</del>"), "{page}");
+        assert!(page.contains("type=\"checkbox\""), "{page}");
+        assert!(page.contains("<title>&lt;b&gt;.md</title>"), "the name is text, not markup");
+    }
+
     use super::chosen_addrs;
 
     fn ips(list: &[&str]) -> Vec<std::net::IpAddr> {

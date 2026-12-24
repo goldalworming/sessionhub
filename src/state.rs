@@ -73,6 +73,10 @@ pub enum Cmd {
     Remote { name: String, reply: Sender<Option<crate::config::Remote>> },
     /// Kill every terminal, then end the actor.
     Shutdown,
+    /// config.toml was written (`config::watch`) — by this actor, or by hand.
+    ConfigFile,
+    /// Note the agent sessions to bring back; the `Shutdown` is right behind.
+    SaveRevive,
 
     // -------------------------------------------------------- scripted control
     //
@@ -2117,6 +2121,21 @@ pub fn run(cfg: Config, rx: Receiver<Cmd>, tx: Sender<Cmd>, registry_cfg: Sender
                     }
                 }
 
+                ClientMsg::RestartDaemon => {
+                    info!("restart asked for from the settings panel");
+                    if let Err(e) = crate::daemon::spawn_restart() {
+                        warn!(error = %e, "could not start the restart");
+                        send_to(
+                            &clients,
+                            id,
+                            json(&ServerMsg::Error {
+                                code: "restart_failed".into(),
+                                message: format!("Could not restart: {e}"),
+                            }),
+                        );
+                    }
+                }
+
                 ClientMsg::UpdateApply => {
                     let rel = match crate::update::check() {
                         Ok(r) => r,
@@ -2577,6 +2596,14 @@ pub fn run(cfg: Config, rx: Receiver<Cmd>, tx: Sender<Cmd>, registry_cfg: Sender
                     }
                     info!(terminal = tid, %color, "tab colour set");
                     send_state(&cfg, &projects, &agent_names, scanned, &clients, &terminals, &dismissed, None);
+                }
+
+                ClientMsg::Unparent { id: tid } => {
+                    let Some(t) = terminals.get_mut(&tid) else { continue };
+                    if t.parent.take().is_some() {
+                        info!(terminal = tid, "taken out from under its parent");
+                        send_state(&cfg, &projects, &agent_names, scanned, &clients, &terminals, &dismissed, None);
+                    }
                 }
 
                 ClientMsg::SaveTerminal { id: tid, name, command, autostart } => {
@@ -3134,6 +3161,52 @@ pub fn run(cfg: Config, rx: Receiver<Cmd>, tx: Sender<Cmd>, registry_cfg: Sender
                     send_to(&clients, *cid, msg.clone());
                 }
                 let _ = reply.send(clients.len());
+            }
+
+            Cmd::SaveRevive => save_revive(&terminals, &revive_path()),
+
+            Cmd::ConfigFile => {
+                // Read here, on the actor: whatever it saved itself is already
+                // on disk, so a file that differs was changed by someone else.
+                let mut fresh = match crate::config::read() {
+                    Ok(f) => f,
+                    Err(e) => {
+                        // Half-typed, most likely. What is running stays.
+                        warn!(error = %e, "config.toml changed but cannot be read; keeping what is running");
+                        continue;
+                    }
+                };
+                // An emptied token line would open the door, not change the key.
+                if fresh.token.is_empty() {
+                    fresh.token = cfg.token.clone();
+                }
+                let text = |c: &Config| toml::to_string(c).unwrap_or_default();
+                if text(&fresh) == text(&cfg) {
+                    continue;
+                }
+                if fresh.token != cfg.token {
+                    if let Err(e) = crate::http::set_token(&fresh.token) {
+                        warn!(error = %e, "could not adopt the token from config.toml");
+                    }
+                }
+                if fresh.lan_access != cfg.lan_access || fresh.lan_addr != cfg.lan_addr {
+                    if let Err(e) = crate::http::set_lan_access(fresh.lan_access, &fresh.lan_addr) {
+                        warn!(error = %e, "could not follow network access from config.toml");
+                    }
+                }
+                crate::http::set_remote_commands(fresh.remote_commands);
+                if fresh.port != cfg.port {
+                    warn!(port = fresh.port, "the port in config.toml changed; it is used from the next start");
+                }
+                cfg = fresh;
+                info!(machines = cfg.remotes.len(), projects = cfg.projects.len(), "config.toml was edited; taken in without a restart");
+                agent_names = enabled_agents(&cfg);
+                let _ = registry_cfg.try_send(cfg.clone());
+                let remotes = json(&remotes_msg(&cfg));
+                for cid in clients.keys() {
+                    send_to(&clients, *cid, remotes.clone());
+                }
+                send_state(&cfg, &projects, &agent_names, scanned, &clients, &terminals, &dismissed, None);
             }
 
             Cmd::Shutdown => {

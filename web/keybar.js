@@ -12,6 +12,7 @@
 import { touchOnlyDevice } from './touchscroll.js';
 
 const LS = 'sh.keybar';
+const LS_VOICE = 'sh.voice.lang';
 
 /// The byte sequence each key sends. All of them are sequences a terminal
 /// actually understands, not key names — the daemon passes bytes through as-is.
@@ -41,6 +42,14 @@ const ROW2 = [
   // clipboard through the browser API — which is also why it needs HTTPS (the
   // tunnel) or localhost: on plain LAN http the browser refuses.
   { label: 'Paste', act: 'paste', title: 'Paste the clipboard into the terminal' },
+  // Speech, heard by the browser in hand — a phone's microphone, not the one
+  // on the machine the agent runs on, which is all an agent's own voice mode
+  // can listen to. What was said is typed, not sent: ⏎ stays a decision.
+  { label: '🎤', act: 'mic', title: 'Dictate — what you say is typed into the terminal' },
+  // The same, heard by Gemini instead of by the browser: slower by a few
+  // seconds, but it works in any browser and copes with two languages in one
+  // sentence. The recording goes through the daemon to OpenRouter.
+  { label: '🎤G', act: 'hear', title: 'Dictate through Gemini — tap, speak, tap again' },
   // Its sibling: on a phone there is no drag-and-drop either. The picker this
   // opens offers files, gallery and camera; the file then rides the same route as a drop —
   // saved on the daemon's machine, its path typed into the terminal.
@@ -77,6 +86,42 @@ const ROW2 = [
 
 /// Letters that have a control-code counterpart. `a` → 0x01 … `z` → 0x1a, plus
 /// a few punctuation marks that are also valid.
+/// A recording as the 16 kHz mono WAV a speech model wants, in base64. What
+/// the recorder produces differs by browser (WebM here, MP4 there); WAV is
+/// the one container every model takes.
+async function wav16k(blob) {
+  const ctx = new AudioContext();
+  const heard = await ctx.decodeAudioData(await blob.arrayBuffer());
+  ctx.close();
+  const off = new OfflineAudioContext(1, Math.ceil(heard.duration * 16000), 16000);
+  const src = off.createBufferSource();
+  src.buffer = heard;
+  src.connect(off.destination);
+  src.start();
+  const pcm = (await off.startRendering()).getChannelData(0);
+  const v = new DataView(new ArrayBuffer(44 + pcm.length * 2));
+  const tag = (at, s) => [...s].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+  tag(0, 'RIFF');
+  v.setUint32(4, 36 + pcm.length * 2, true);
+  tag(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); // PCM
+  v.setUint16(22, 1, true); // one channel
+  v.setUint32(24, 16000, true);
+  v.setUint32(28, 32000, true); // bytes a second
+  v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  tag(36, 'data');
+  v.setUint32(40, pcm.length * 2, true);
+  pcm.forEach((x, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, x)) * 0x7fff, true));
+  return new Promise((done, fail) => {
+    const r = new FileReader();
+    r.onload = () => done(r.result.slice(r.result.indexOf(',') + 1));
+    r.onerror = () => fail(r.error);
+    r.readAsDataURL(new Blob([v]));
+  });
+}
+
 function ctrlByte(ch) {
   const c = ch.toUpperCase().charCodeAt(0);
   if (c >= 64 && c <= 95) return String.fromCharCode(c - 64); // @ A..Z [ \ ] ^ _
@@ -88,8 +133,17 @@ export class KeyBar {
   /// `send(text)` sends bytes to the terminal currently active.
   /// `onResize()` is called when the bar's height changes, so the PTY is
   /// renegotiated.
-  constructor(host, { send, onResize, onPaste, onUpload, onLinks, onSelect }) {
+  constructor(host, { send, onResize, onPaste, onUpload, onLinks, onSelect, onSay, onHear, onNote }) {
+    /// `onHear(wavBase64)` resolves to the words in a recording.
+    this.onHear = onHear;
+    /// The recording now running for it, and whether its answer is awaited.
+    this.tape = null;
+    this.waiting = false;
     this.send = send;
+    this.onSay = onSay;
+    this.onNote = onNote;
+    /// The dictation now listening, if one is.
+    this.rec = null;
     this.onPaste = onPaste;
     this.onUpload = onUpload;
     this.onLinks = onLinks;
@@ -179,6 +233,14 @@ export class KeyBar {
       this.onUpload?.();
       return;
     }
+    if (btn.dataset.act === 'mic') {
+      this.dictate();
+      return;
+    }
+    if (btn.dataset.act === 'hear') {
+      this.hear();
+      return;
+    }
     if (btn.dataset.act === 'links') {
       this.onLinks?.();
       return;
@@ -190,6 +252,102 @@ export class KeyBar {
     const seq = btn.dataset.seq;
     if (seq === undefined) return;
     this.send(this.wrap(seq));
+    this.paint();
+  }
+
+  /// Listen for one utterance and hand its text to `onSay`. A second tap
+  /// while listening stops it.
+  ///
+  /// One utterance per tap, not a running dictation: Chrome on Android ends
+  /// a "continuous" one by itself after each sentence and repeats what it
+  /// already gave. The language is the browser's own, unless `sh.voice.lang`
+  /// in localStorage names another (`id-ID`, `en-US`).
+  dictate() {
+    if (this.rec) {
+      this.rec.stop();
+      return;
+    }
+    const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Rec || !window.isSecureContext) {
+      this.onNote?.(
+        window.isSecureContext
+          ? 'This browser has no speech recognition — Chrome and Safari do.'
+          : 'The microphone needs HTTPS: open sessionhub through local HTTPS or the tunnel.',
+      );
+      return;
+    }
+    const rec = new Rec();
+    rec.lang = localStorage.getItem(LS_VOICE) || navigator.language;
+    rec.onresult = (e) => {
+      const said = [...e.results].filter((r) => r.isFinal).map((r) => r[0].transcript).join(' ').trim();
+      if (said) this.onSay?.(said + ' ');
+    };
+    rec.onerror = (e) => {
+      // Silence and a second tap are not failures.
+      if (e.error === 'no-speech' || e.error === 'aborted') return;
+      this.onNote?.(
+        e.error === 'not-allowed' || e.error === 'service-not-allowed'
+          ? 'The browser refused the microphone — allow it for this site and try again.'
+          : `Dictation failed (${e.error}).`,
+      );
+    };
+    rec.onend = () => {
+      this.rec = null;
+      this.paint();
+    };
+    this.rec = rec;
+    try {
+      rec.start();
+    } catch {
+      this.rec = null;
+    }
+    this.paint();
+  }
+
+  /// Record until the second tap (a minute at most), then have the recording
+  /// turned into text and hand that to `onSay`.
+  async hear() {
+    if (this.tape) {
+      this.tape.stop();
+      return;
+    }
+    if (this.waiting) return;
+    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+      this.onNote?.(
+        window.isSecureContext
+          ? 'This browser cannot record.'
+          : 'The microphone needs HTTPS: open sessionhub through local HTTPS or the tunnel.',
+      );
+      return;
+    }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      this.onNote?.('The browser refused the microphone — allow it for this site and try again.');
+      return;
+    }
+    const tape = new MediaRecorder(stream);
+    const parts = [];
+    const cap = setTimeout(() => tape.stop(), 60_000);
+    tape.ondataavailable = (e) => parts.push(e.data);
+    tape.onstop = async () => {
+      clearTimeout(cap);
+      stream.getTracks().forEach((t) => t.stop());
+      this.tape = null;
+      this.waiting = true;
+      this.paint();
+      try {
+        const said = await this.onHear(await wav16k(new Blob(parts)));
+        if (said) this.onSay?.(said + ' ');
+      } catch (e) {
+        this.onNote?.(`Dictation failed: ${e.message}`);
+      }
+      this.waiting = false;
+      this.paint();
+    };
+    this.tape = tape;
+    tape.start();
     this.paint();
   }
 
@@ -250,6 +408,10 @@ export class KeyBar {
       if (this[k.mod]) b.classList.add('armed');
     } else if (k.act) {
       b.dataset.act = k.act;
+      // Listening has to look like listening.
+      if (k.act === 'mic' && this.rec) b.classList.add('armed');
+      if (k.act === 'hear' && this.tape) b.classList.add('armed');
+      if (k.act === 'hear' && this.waiting) b.textContent = '…';
     } else {
       b.dataset.seq = k.seq;
     }

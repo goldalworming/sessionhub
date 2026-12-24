@@ -1004,6 +1004,33 @@ pub fn load_or_create() -> io::Result<Config> {
     Ok(cfg)
 }
 
+/// The config as the file has it now, and nothing else: no file is made, none
+/// is written back. For a file edited by hand while the daemon runs — where
+/// `load_or_create` would answer a file caught mid-save with a brand-new one.
+pub fn read() -> io::Result<Config> {
+    let path = config_path();
+    toml::from_str::<Config>(&fs::read_to_string(&path)?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{path:?}: {e}")))
+}
+
+/// Tell `then` each time the config file is written, the daemon's own saves
+/// included — whoever listens reads the file and sees whether it differs.
+pub fn watch(then: impl Fn() + Send + 'static) {
+    let stamp = || fs::metadata(config_path()).and_then(|m| m.modified()).ok();
+    std::thread::spawn(move || {
+        let mut last = stamp();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let now = stamp();
+            // `None`: gone for a moment, as an editor's save does it.
+            if now.is_some() && now != last {
+                last = now;
+                then();
+            }
+        }
+    });
+}
+
 pub fn save(cfg: &Config) -> io::Result<()> {
     fs::create_dir_all(dir())?;
     let text = toml::to_string_pretty(cfg)

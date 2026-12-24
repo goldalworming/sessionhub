@@ -261,7 +261,7 @@ extern "C" fn on_stop(_this: Id, _cmd: Sel, _sender: Id) {
     let Some(token) = TRAY.with(|t| t.borrow().as_ref().map(|tr| tr.cfg.token.clone())) else {
         return;
     };
-    if daemon::request_stop(s.port, &token) {
+    if daemon::request_stop(s.port, &token, false) {
         daemon::wait_gone(s.pid, Duration::from_secs(10));
         daemon::remove_pid_file();
     } else {

@@ -215,7 +215,7 @@ export class Editor {
   }
 
   /// Everything besides Save, gathered behind the one button that opens them —
-  /// wrap and theme apply to every text file, viewing rendered only to HTML,
+  /// wrap and theme apply to every text file, viewing rendered to HTML and markdown,
   /// and a binary or an image has neither a wrap nor a theme to speak of.
   /// Download applies to anything, so it sits outside that check.
   moreItems() {
@@ -259,6 +259,14 @@ export class Editor {
       items.push({
         label: 'Open rendered, in a new tab',
         run: () => window.open(this.fileUrl(), '_blank', 'noopener'),
+      });
+    }
+    // Markdown too, turned into a page by the daemon (`render=md`). Like the
+    // HTML above, it is the file on disk: save first to see an edit.
+    if (/\.(md|markdown)$/i.test(meta?.name || '')) {
+      items.push({
+        label: 'Open rendered, in a new tab',
+        run: () => window.open(`${this.fileUrl()}&render=md`, '_blank', 'noopener'),
       });
     }
     if (this.current && !meta?.diff) {

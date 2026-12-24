@@ -94,10 +94,42 @@ function insertIntoField(field, text) {
 const linksSheet = new LinksSheet(document.body);
 const textSheet = new TextSheet(document.body);
 
+/// The field text from outside belongs in — pasted or spoken: wherever the
+/// cursor is. With a dialog open — naming a terminal, say — the focused thing
+/// is an ordinary input, and sending the text past it into the terminal behind
+/// drops it somewhere the user cannot see and did not ask for.
+function focusedField() {
+  const focused = document.activeElement;
+  return focused &&
+    (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA') &&
+    // xterm's own hidden textarea is not a field to type into — text meant for
+    // the terminal has to go through `term.paste` for bracketed paste.
+    !focused.classList.contains('xterm-helper-textarea')
+    ? focused
+    : null;
+}
+
 const keybar = new KeyBar(document.getElementById('stage'), {
   send: (text) => {
     if (activeId !== null) conn.sendInput(activeId, text);
   },
+  // The 🎤 key: what was said, put where a paste would go.
+  onSay: (text) => {
+    const field = focusedField();
+    const entry = activeId === null ? null : terms.get(activeId);
+    if (field) insertIntoField(field, text);
+    else entry?.term.paste(text);
+    tele.track('dictate', { chars: text.length });
+  },
+  // Always this page's own daemon, whichever machine the terminal is on: the
+  // key it needs is one machine's, and the text comes back here either way.
+  onHear: async (wav) => {
+    const r = await fetch(`/api/transcribe?token=${encodeURIComponent(token)}`, { method: 'POST', body: wav });
+    const text = (await r.text()).trim();
+    if (!r.ok) throw new Error(text || `HTTP ${r.status}`);
+    return text;
+  },
+  onNote: (text) => banner(text, false),
   onResize: () => relayout(),
   // The 🔗 key: every URL this terminal has printed, in a tappable list. The
   // scan runs here, when asked — never per output frame.
@@ -127,20 +159,9 @@ const keybar = new KeyBar(document.getElementById('stage'), {
   // knows whether the program asked for bracketed paste, and an agent that did
   // must see the wrapping or it treats a pasted prompt as typed keystrokes.
   onPaste: async () => {
-    // The clipboard belongs wherever the cursor is. With a dialog open — naming
-    // a terminal, say — the focused thing is an ordinary input, and sending the
-    // text past it into the terminal behind drops it somewhere the user cannot
-    // see and did not ask for. On a phone this button is the only way to paste
-    // at all, so getting the target wrong makes those fields unfillable.
-    const focused = document.activeElement;
-    const field =
-      focused &&
-      (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA') &&
-      // xterm's own hidden textarea is not a field to type into — text meant for
-      // the terminal has to go through `term.paste` for bracketed paste.
-      !focused.classList.contains('xterm-helper-textarea')
-        ? focused
-        : null;
+    // On a phone this button is the only way to paste at all, so getting the
+    // target wrong makes a dialog's fields unfillable (`focusedField`).
+    const field = focusedField();
 
     const entry = activeId === null ? null : terms.get(activeId);
     if (!field && !entry) return;
@@ -1057,6 +1078,12 @@ function terminalMenu(t, { ordering = false } = {}) {
   // Only offered when there is something to clear — a permanently greyed-out
   // row teaches nothing.
   if (t.color) items.push({ label: 'No colour', swatch: '', run: () => setColor(t.id, '') });
+
+  // A terminal an agent started hangs under that agent's in the sidebar.
+  // Offered only while it does: the parent has to be running too.
+  if (t.parent != null && state.terminals.some((x) => x.alive && x.id === t.parent)) {
+    items.push({ label: 'Detach from its parent', run: () => conn.send({ t: 'unparent', id: t.id }) });
+  }
 
   // Reordering for a screen with no mouse to drag with. Offered only in the
   // direction there is somewhere to go.
@@ -2514,7 +2541,7 @@ const settings = new Settings(
   // facade — so the Update section of a remote's panel updates that remote.
   (what) =>
     conn.send({
-      t: { apply: 'update_apply', apply_web: 'update_apply_web' }[what] || 'update_check',
+      t: { apply: 'update_apply', apply_web: 'update_apply_web', restart: 'restart_daemon' }[what] || 'update_check',
     }),
   // Updating an agent opens a terminal running its own updater, so what it says
   // is watched rather than swallowed. It lands on the machine whose settings are
@@ -3249,7 +3276,10 @@ conn.on.onStatus = (kind, m) => {
   if (kind === 'open' && m === local) local.conn.send({ t: 'remotes' });
   // A background machine going down must not hijack the banner: it is not what
   // the user is looking at, and the dot on its tab already says so.
-  if (m && m !== current) return;
+  if (m && m !== current) {
+    if (kind === 'open') m.lostAt = 0;
+    return;
+  }
   const retry = {
     label: 'Retry now',
     run: () => {
@@ -3258,7 +3288,11 @@ conn.on.onStatus = (kind, m) => {
       m.conn.retry();
     },
   };
-  if (m && kind === 'lost' && was !== 'lost') {
+  // Once per outage (`lostAt`): every failed reconnect passes through
+  // 'connecting' and back to 'lost', and each used to be counted as a loss of
+  // its own — a machine switched off for 18 minutes read as 100 of them, and
+  // `conn_back` timed only the last attempt.
+  if (m && kind === 'lost' && was !== 'lost' && !m.lostAt) {
     m.lostAt = performance.now();
     // Why, and whether the page was even on screen: a phone dropping its
     // socket while asleep is not the same problem as a link dying under

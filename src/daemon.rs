@@ -187,8 +187,20 @@ pub fn probe(port: u16, token: &str) -> Option<Status> {
     })
 }
 
-pub fn request_stop(port: u16, token: &str) -> bool {
-    request(port, "POST", &format!("/api/stop?token={token}")).is_some()
+/// `revive`: have it note its agent sessions first, for the daemon started
+/// next to bring back (`state::save_revive`).
+pub fn request_stop(port: u16, token: &str, revive: bool) -> bool {
+    let revive = if revive { "&revive=1" } else { "" };
+    request(port, "POST", &format!("/api/stop?token={token}{revive}")).is_some()
+}
+
+/// `sessionhubd restart --revive`, as a process of its own: the daemon cannot
+/// start its successor itself, the port is its own until it is gone.
+pub fn spawn_restart() -> io::Result<()> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["restart", "--revive", "--home"]).arg(crate::config::home());
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    platform_detach(&mut cmd)
 }
 
 /// Tell the daemon to re-read its config — used after the token is rotated.
